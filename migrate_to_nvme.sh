@@ -22,6 +22,15 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
+# Verify required system tools BEFORE modifying any disks
+for cmd in rsync parted wipefs mkfs.ext4 blkid update-initramfs update-grub; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "[-] ERROR: Required tool '$cmd' is not installed." >&2
+    echo "    Install missing tools with: sudo apt update && sudo apt install -y rsync parted" >&2
+    exit 1
+  fi
+done
+
 CURRENT_ROOT=$(findmnt -n -o SOURCE /)
 if [[ "$CURRENT_ROOT" == *"nvme"* ]]; then
   echo "[-] ERROR: Your system is ALREADY running from an NVMe drive ($CURRENT_ROOT)!" >&2
@@ -64,15 +73,20 @@ if [[ ! "$CONFIRM" =~ ^[yY]$ ]]; then
   exit 0
 fi
 
-# Cleanup trap in case of unexpected interruption
+# Cleanup trap with rollback protection if aborted before completion
+MIGRATION_DONE=0
 cleanup() {
   echo "[*] Cleaning up temporary mounts..."
   umount "$MNT_CUR" 2>/dev/null || true
   umount "$MNT_SSD" 2>/dev/null || true
   rmdir "$MNT_CUR" 2>/dev/null || true
   rmdir "$MNT_SSD" 2>/dev/null || true
+  if [ "$MIGRATION_DONE" -eq 0 ] && [ -f /etc/default/grub.d/zz-nvme-root.cfg ]; then
+    rm -f /etc/default/grub.d/zz-nvme-root.cfg
+    echo "[*] Rolled back incomplete GRUB drop-in on eMMC."
+  fi
 }
-trap cleanup EXIT ERR INT TERM
+trap cleanup EXIT INT TERM
 
 # 2. ENSURE INITRAMFS HAS NVME MODULES
 echo ""
@@ -92,7 +106,6 @@ update-initramfs -u -k all
 echo ""
 echo "[2/6] Partitioning and formatting $NVME_DEV..."
 
-# Unmount and disable swap if any existing partitions are active
 swapoff -a 2>/dev/null || true
 umount "${NVME_DEV}"* 2>/dev/null || true
 
@@ -101,7 +114,13 @@ parted -s "$NVME_DEV" mklabel gpt
 parted -s -a optimal "$NVME_DEV" mkpart "$PART_LABEL" ext4 1MiB 100%
 udevadm settle
 partprobe "$NVME_DEV" || true
+udevadm settle
 sleep 1
+
+if [ ! -b "$NVME_PART" ]; then
+  echo "[-] ERROR: Partition $NVME_PART did not appear after partitioning." >&2
+  exit 1
+fi
 
 mkfs.ext4 -F -L "$PART_LABEL" "$NVME_PART"
 udevadm settle
@@ -130,8 +149,11 @@ mkdir -p "$MNT_SSD" "$MNT_CUR"
 mount "$NVME_PART" "$MNT_SSD"
 mount --bind / "$MNT_CUR"
 
-# Copy rootfs without traversing into /boot/efi or /var/persist
-rsync -axHAWX --numeric-ids --info=progress2 "$MNT_CUR/" "$MNT_SSD/"
+# Copy rootfs without traversing into separate filesystems or temp mount directories
+rsync -axHAWX --numeric-ids --info=progress2 \
+  --exclude="$MNT_SSD" \
+  --exclude="$MNT_CUR" \
+  "$MNT_CUR/" "$MNT_SSD/"
 
 # Ensure mountpoint directories exist on the SSD
 mkdir -p "$MNT_SSD"/{dev,proc,sys,run,tmp,mnt,media,boot/efi,var/persist}
@@ -144,8 +166,18 @@ rmdir "$MNT_CUR"
 echo ""
 echo "[5/6] Configuring SSD rootfs (fstab, power masks, auto-sync service)..."
 
-# 6a. Replace the root (/) entry in fstab
-sed -i "s|^LABEL=writable.*|UUID=${NEW_UUID}   /   ext4   discard,errors=remount-ro,noatime   0   1|" "$MNT_SSD/etc/fstab"
+# 6a. Replace root (/) entry safely and verify the new UUID is present
+ROOT_LINE="UUID=${NEW_UUID}   /   ext4   discard,errors=remount-ro,noatime   0   1"
+if grep -qs "^LABEL=writable" "$MNT_SSD/etc/fstab"; then
+  sed -i "s|^LABEL=writable.*|${ROOT_LINE}|" "$MNT_SSD/etc/fstab"
+else
+  sed -i "s|^[[:space:]]*[^#[:space:]].*[[:space:]]/[[:space:]].*|${ROOT_LINE}|" "$MNT_SSD/etc/fstab"
+fi
+
+if ! grep -qs "$NEW_UUID" "$MNT_SSD/etc/fstab"; then
+  echo "[-] ERROR: Failed to update '/' entry in $MNT_SSD/etc/fstab!" >&2
+  exit 1
+fi
 echo "[+] Updated /etc/fstab on SSD:"
 cat "$MNT_SSD/etc/fstab"
 
@@ -156,25 +188,35 @@ for target in sleep.target suspend.target hibernate.target hybrid-sleep.target; 
 done
 echo "[+] Masked systemd sleep targets on SSD"
 
-# 6c. Install sync-boot-emmc script onto SSD
+# 6c. Save exact eMMC Root UUID for sync-boot-emmc
+EMMC_UUID=$(blkid -s UUID -o value "$CURRENT_ROOT" || true)
+if [ -n "$EMMC_UUID" ]; then
+  mkdir -p "$MNT_SSD/etc/default"
+  echo "EMMC_UUID=\"${EMMC_UUID}\"" > "$MNT_SSD/etc/default/sync-boot-emmc"
+  echo "[+] Saved eMMC UUID ($EMMC_UUID) to /etc/default/sync-boot-emmc on SSD"
+fi
+
+# 6d. Install sync-boot-emmc script onto SSD
 mkdir -p "$MNT_SSD/usr/local/sbin"
 cp "$SCRIPT_DIR/sync-boot-emmc" "$MNT_SSD/usr/local/sbin/sync-boot-emmc"
 chmod +x "$MNT_SSD/usr/local/sbin/sync-boot-emmc"
 echo "[+] Installed /usr/local/sbin/sync-boot-emmc on SSD"
 
-# 6d. Install and enable systemd shutdown sync service on SSD
+# 6e. Install and enable systemd shutdown sync service on SSD
 cp "$SCRIPT_DIR/sync-boot-emmc.service" "$MNT_SSD/etc/systemd/system/sync-boot-emmc.service"
 systemctl --root="$MNT_SSD" enable sync-boot-emmc.service 2>/dev/null || {
-  mkdir -p "$MNT_SSD/etc/systemd/system/reboot.target.wants" \
-           "$MNT_SSD/etc/systemd/system/shutdown.target.wants" \
-           "$MNT_SSD/etc/systemd/system/poweroff.target.wants"
-  ln -sf /etc/systemd/system/sync-boot-emmc.service "$MNT_SSD/etc/systemd/system/reboot.target.wants/"
+  mkdir -p "$MNT_SSD/etc/systemd/system/shutdown.target.wants" \
+           "$MNT_SSD/etc/systemd/system/reboot.target.wants" \
+           "$MNT_SSD/etc/systemd/system/poweroff.target.wants" \
+           "$MNT_SSD/etc/systemd/system/halt.target.wants"
   ln -sf /etc/systemd/system/sync-boot-emmc.service "$MNT_SSD/etc/systemd/system/shutdown.target.wants/"
+  ln -sf /etc/systemd/system/sync-boot-emmc.service "$MNT_SSD/etc/systemd/system/reboot.target.wants/"
   ln -sf /etc/systemd/system/sync-boot-emmc.service "$MNT_SSD/etc/systemd/system/poweroff.target.wants/"
+  ln -sf /etc/systemd/system/sync-boot-emmc.service "$MNT_SSD/etc/systemd/system/halt.target.wants/"
 }
 echo "[+] Installed and enabled sync-boot-emmc.service on SSD"
 
-# 6e. Install APT post-invoke hook on SSD
+# 6f. Install APT post-invoke hook on SSD
 mkdir -p "$MNT_SSD/etc/apt/apt.conf.d"
 cat << 'EOF' > "$MNT_SSD/etc/apt/apt.conf.d/99-sync-boot-emmc"
 DPkg::Post-Invoke {
@@ -192,9 +234,8 @@ echo "[6/6] Updating GRUB on eMMC..."
 update-grub
 
 sync
-
-# Clear trap on normal completion
-trap - EXIT ERR INT TERM
+MIGRATION_DONE=1
+trap - EXIT INT TERM
 
 echo ""
 echo "=========================================================="

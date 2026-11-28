@@ -1,13 +1,15 @@
 [Unit]
 Description=Sync /boot to eMMC before reboot/shutdown
 DefaultDependencies=no
-Before=reboot.target shutdown.target halt.target poweroff.target
-RequiresMountsFor=/boot
+Before=umount.target shutdown.target reboot.target poweroff.target halt.target
+RequiresMountsFor=/boot /var/lib/misc
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/sync-boot-emmc
 TimeoutSec=60
+StandardOutput=journal+console
+StandardError=journal+console
 
 [Install]
-WantedBy=reboot.target shutdown.target poweroff.target
+WantedBy=shutdown.target reboot.target poweroff.target halt.target

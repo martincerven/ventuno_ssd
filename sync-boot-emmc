@@ -3,6 +3,16 @@ set -euo pipefail
 
 EMMC_DEV="/dev/mmcblk0p71"
 SYNC_MNT="/run/emmc_boot_sync"
+STATE_FILE="/var/lib/misc/boot-sync.hash"
+
+# Load dynamic EMMC_UUID captured during migration
+if [ -f /etc/default/sync-boot-emmc ]; then
+  # shellcheck source=/dev/null
+  source /etc/default/sync-boot-emmc
+  if [ -n "${EMMC_UUID:-}" ] && [ -e "/dev/disk/by-uuid/$EMMC_UUID" ]; then
+    EMMC_DEV="/dev/disk/by-uuid/$EMMC_UUID"
+  fi
+fi
 
 # 1. Only execute if currently booted on NVMe
 CURRENT_ROOT=$(findmnt -n -o SOURCE /)
@@ -11,7 +21,13 @@ if [[ "$CURRENT_ROOT" != *"nvme"* ]]; then
   exit 0
 fi
 
-# 2. Verify if eMMC root partition is present
+# 2. Check if /boot actually changed (exclude /boot/efi and grubenv which updates on every boot)
+CURRENT_HASH=$(find /boot -xdev \( -type f -o -type l \) -not -path '/boot/efi*' -not -path '/boot/grub/grubenv' -printf '%P %T@ %s %l\n' | LC_ALL=C sort | sha256sum | awk '{print $1}')
+if [ "${1:-}" != "--force" ] && [ -f "$STATE_FILE" ] && [ "$CURRENT_HASH" == "$(cat "$STATE_FILE" 2>/dev/null)" ]; then
+  exit 0
+fi
+
+# 3. Verify eMMC root partition is present
 if [ ! -b "$EMMC_DEV" ]; then
   echo "[-] ERROR: eMMC partition $EMMC_DEV not found!" >&2
   exit 1
@@ -23,14 +39,16 @@ cleanup() {
   fi
   rmdir "$SYNC_MNT" 2>/dev/null || true
 }
-trap cleanup EXIT ERR INT TERM
+trap cleanup EXIT INT TERM
 
-echo "[+] Syncing /boot from NVMe to eMMC..."
+echo "[+] Changes detected in /boot. Syncing from NVMe to eMMC ($EMMC_DEV)..."
 mkdir -p "$SYNC_MNT"
 mount "$EMMC_DEV" "$SYNC_MNT"
 
-
-rsync -ax --delete /boot/ "$SYNC_MNT/boot/"
-
+rsync -ax --delete --exclude='efi' /boot/ "$SYNC_MNT/boot/"
 sync
+
+mkdir -p "$(dirname "$STATE_FILE")"
+echo "$CURRENT_HASH" > "$STATE_FILE"
+
 echo "[+] Successfully synced /boot to eMMC."
